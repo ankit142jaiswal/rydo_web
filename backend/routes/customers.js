@@ -1,6 +1,8 @@
 const express = require('express');
 const User = require('../models/User');
 const Ride = require('../models/Ride');
+const { ensureRideOtp } = require('../utils/rideOtp');
+const { calculateFare, distanceKm, parseReturnTrip, estimatedMinutes } = require('../utils/fare');
 const jwt = require('jsonwebtoken');
 const router = express.Router();
 
@@ -10,7 +12,7 @@ const authenticate = async (req, res, next) => {
     const token = req.headers.authorization?.split(' ')[1];
     if (!token) throw new Error();
     
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'rydo_secret');
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'Rydo_secret');
     const user = await User.findById(decoded.userId);
     if (!user) throw new Error();
     
@@ -211,6 +213,7 @@ router.get('/profile', authenticate, async (req, res) => {
     }
     
     const customer = await User.findById(req.user._id).select('-password');
+    await ensureRideOtp(customer);
     res.json({ success: true, customer });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -260,39 +263,25 @@ router.post('/estimate', authenticate, async (req, res) => {
         message: 'Pickup and destination coordinates are required' 
       });
     }
-    
-    // Calculate distance (simplified - in real app use Google Maps API)
-    const distance = Math.sqrt(
-      Math.pow(destination.coordinates[0] - pickup.coordinates[0], 2) +
-      Math.pow(destination.coordinates[1] - pickup.coordinates[1], 2)
-    ) * 111; // Rough km conversion
-    
-    const actualDistance = Math.max(distance, 1); // Minimum 1km
-    
-    // Calculate fare
-    const rates = {
-      'bike-taxi': { base: 25, perKm: 8, time: 15 },
-      'courier': { base: 20, perKm: 6, time: 20 },
-      'auto': { base: 40, perKm: 12, time: 12 },
-      'mini-truck': { base: 100, perKm: 20, time: 25 },
-      'truck': { base: 200, perKm: 35, time: 30 }
-    };
-    
-    const rate = rates[serviceType] || rates['bike-taxi'];
-    const baseFare = rate.base;
-    const distanceFare = actualDistance * rate.perKm;
-    const total = baseFare + distanceFare;
-    const estimatedTime = Math.ceil(actualDistance * rate.time / 10); // minutes
-    
+
+    const { returnTrip, error } = parseReturnTrip(req.body.returnTrip);
+    if (error) return res.status(400).json({ success: false, message: error });
+
+    const actualDistance = distanceKm(pickup.coordinates, destination.coordinates);
+    const fare = calculateFare(actualDistance, serviceType, returnTrip);
+
     res.json({
       success: true,
       estimate: {
-        distance: Math.round(actualDistance * 100) / 100,
-        estimatedTime,
+        distance: actualDistance,
+        estimatedTime: estimatedMinutes(actualDistance, serviceType, returnTrip),
+        returnTrip,
         fare: {
-          baseFare,
-          distanceFare: Math.round(distanceFare),
-          total: Math.round(total)
+          baseFare: fare.baseFare,
+          distanceFare: fare.distanceFare,
+          returnFare: fare.returnFare,
+          waitingCharge: fare.waitingCharge,
+          total: fare.total
         }
       }
     });

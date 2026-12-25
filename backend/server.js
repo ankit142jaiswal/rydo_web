@@ -33,10 +33,10 @@ const buildProductionOrigins = () => {
 };
 
 // Origin patterns that are always allowed (Rydo deployments + local development).
-// Matches: rydo*.vercel.app (incl. preview URLs), rydo*.onrender.com,
+// Matches: Rydo*.vercel.app (incl. preview URLs), Rydo*.onrender.com,
 // and localhost / 127.0.0.1 on any port (Flutter web uses random ports).
 const allowedOriginPatterns = [
-  /^https:\/\/([a-z0-9-]+\.)*rydo[a-z0-9-]*\.vercel\.app$/i,
+  /^https:\/\/([a-z0-9-]+\.)*Rydo[a-z0-9-]*\.vercel\.app$/i,
   /^https:\/\/rydo[a-z0-9-]*\.onrender\.com$/i,
   /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/
 ];
@@ -143,7 +143,7 @@ app.set('io', io);
 // Routes
 app.get('/', (req, res) => {
   res.json({
-    message: 'RYDO Web API Server',
+    message: 'Rydo Web API Server',
     version: '1.0.0',
     status: 'Running',
     features: {
@@ -184,7 +184,23 @@ app.use((err, req, res, next) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`🚀 RYDO Web Server running on port ${PORT}`);
+  // Give uploads and cold-start requests more time before the server
+  // closes the socket.  Render free instances can be slow to wake up,
+  // and large multipart bodies would otherwise get errno=10054.
+  server.keepAliveTimeout = 65_000;   // slightly > Render's 60-s proxy timeout
+  server.headersTimeout   = 70_000;
+  console.log(`🚀 Rydo Web Server running on port ${PORT}`);
   console.log(`📱 Environment: ${process.env.NODE_ENV || 'development'}`);
   console.log(`🌐 Admin Dashboard: http://localhost:${PORT}`);
+
+  // Keep Render free-tier instance warm: ping ourselves every 14 minutes
+  // so the server never cold-starts mid-upload (free instances sleep at 15 min).
+  if (process.env.NODE_ENV === 'production' && process.env.RENDER_EXTERNAL_URL) {
+    const https = require('https');
+    setInterval(() => {
+      https.get(`${process.env.RENDER_EXTERNAL_URL}/`, (res) => {
+        console.log(`🏓 Keep-alive ping → ${res.statusCode}`);
+      }).on('error', (e) => console.warn('Keep-alive ping failed:', e.message));
+    }, 14 * 60 * 1000);
+  }
 });

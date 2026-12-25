@@ -3,11 +3,12 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { validationResult, body } = require('express-validator');
 const { authenticateToken } = require('../middleware/auth');
+const { generateUniqueRideOtp, ensureRideOtp } = require('../utils/rideOtp');
 const router = express.Router();
 
 // Generate JWT Token
 const generateToken = (userId) => {
-  return jwt.sign({ userId }, process.env.JWT_SECRET || 'rydo_secret', { expiresIn: '7d' });
+  return jwt.sign({ userId }, process.env.JWT_SECRET || 'Rydo_secret', { expiresIn: '7d' });
 };
 
 // Register User
@@ -28,7 +29,7 @@ router.post('/register', [
 
     // Check admin code if registering as admin
     if (role === 'admin') {
-      const requiredAdminCode = process.env.ADMIN_CODE || 'RYDO_ADMIN_2023';
+      const requiredAdminCode = process.env.ADMIN_CODE || 'Rydo_ADMIN_2023';
       if (!adminCode || adminCode !== requiredAdminCode) {
         return res.status(400).json({ 
           success: false, 
@@ -51,7 +52,8 @@ router.post('/register', [
       userData.customerDetails = {
         addresses: [],
         totalRides: 0,
-        rating: 5.0
+        rating: 5.0,
+        rideOtp: await generateUniqueRideOtp()
       };
     } else if (role === 'driver') {
       userData.driverDetails = {
@@ -80,7 +82,8 @@ router.post('/register', [
         name: user.name,
         email: user.email,
         phone: user.phone,
-        role: user.role
+        role: user.role,
+        ...(user.role === 'customer' && { rideOtp: user.customerDetails?.rideOtp })
       }
     });
   } catch (error) {
@@ -109,6 +112,7 @@ router.post('/login', [
     }
 
     const token = generateToken(user._id);
+    const rideOtp = await ensureRideOtp(user);
 
     res.json({
       success: true,
@@ -121,7 +125,8 @@ router.post('/login', [
         phone: user.phone,
         role: user.role,
         wallet: user.wallet,
-        isVerified: user.isVerified
+        isVerified: user.isVerified,
+        ...(rideOtp && { rideOtp })
       }
     });
   } catch (error) {
@@ -136,6 +141,7 @@ router.get('/profile', authenticateToken, async (req, res) => {
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
+    await ensureRideOtp(user);
     res.json({ success: true, user });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

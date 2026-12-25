@@ -14,7 +14,7 @@ const authenticateToken = (req, res, next) => {
     });
   }
 
-  jwt.verify(token, process.env.JWT_SECRET || 'rydo_secret', (err, user) => {
+  jwt.verify(token, process.env.JWT_SECRET || 'Rydo_secret', (err, user) => {
     if (err) {
       return res.status(403).json({
         success: false,

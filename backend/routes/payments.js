@@ -17,7 +17,19 @@ const razorpay = new Razorpay({
 // end-to-end. In production a real RAZORPAY_KEY_SECRET must be set.
 const isRealSecretConfigured = () => {
   const secret = process.env.RAZORPAY_KEY_SECRET;
-  return secret && secret !== 'thisissecretkey' && secret.length > 10;
+  if (!secret || secret.length <= 10) return false;
+  const s = secret.toLowerCase();
+  // Treat template placeholders as "not configured"
+  return s !== 'thisissecretkey' && !s.startsWith('replace') && !s.startsWith('your_') && !s.includes('xxxx');
+};
+
+// Turns a Razorpay SDK error into a readable message for the app.
+const razorpayErrorMessage = (error, fallback) => {
+  const status = error?.statusCode;
+  const desc = error?.error?.description;
+  if (status === 401) return 'Payment gateway authentication failed. Check RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET on the server.';
+  if (desc) return `${fallback}: ${desc}`;
+  return fallback;
 };
 
 const verifySignature = (orderId, paymentId, signature) => {
@@ -54,7 +66,7 @@ const authenticate = async (req, res, next) => {
     const token = req.headers.authorization?.split(' ')[1];
     if (!token) throw new Error();
     
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'rydo_secret');
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'Rydo_secret');
     const user = await User.findById(decoded.userId);
     if (!user) throw new Error();
     
@@ -104,7 +116,7 @@ router.post('/create-order', authenticate, async (req, res) => {
     });
   } catch (error) {
     console.error('Razorpay order creation error:', error);
-    res.status(500).json({ success: false, message: 'Failed to create payment order' });
+    res.status(500).json({ success: false, message: razorpayErrorMessage(error, 'Failed to create payment order') });
   }
 });
 
@@ -147,7 +159,7 @@ router.post('/add-to-wallet', authenticate, async (req, res) => {
   try {
     const { amount } = req.body;
     
-    if (amount < 1 || amount > 10000) {
+    if (typeof amount !== 'number' || !isFinite(amount) || amount < 1 || amount > 10000) {
       return res.status(400).json({ 
         success: false, 
         message: 'Amount must be between ₹1 and ₹10,000' 
@@ -157,7 +169,8 @@ router.post('/add-to-wallet', authenticate, async (req, res) => {
     const options = {
       amount: Math.round(amount * 100), // Convert to paise
       currency: 'INR',
-      receipt: `wallet_${req.user._id}_${Date.now()}`,
+      // Razorpay limits receipt to 40 chars: "wlt_" + 13-digit time + "_" + 8 chars of user id = 26
+      receipt: `wlt_${Date.now()}_${req.user._id.toString().slice(-8)}`,
       notes: {
         purpose: 'wallet_recharge',
         userId: req.user._id.toString()
@@ -177,7 +190,7 @@ router.post('/add-to-wallet', authenticate, async (req, res) => {
     });
   } catch (error) {
     console.error('Wallet recharge error:', error);
-    res.status(500).json({ success: false, message: 'Failed to create wallet recharge order' });
+    res.status(500).json({ success: false, message: razorpayErrorMessage(error, 'Failed to create wallet recharge order') });
   }
 });
 

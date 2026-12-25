@@ -1,6 +1,7 @@
 const express = require('express');
 const User = require('../models/User');
 const Ride = require('../models/Ride');
+const DriverDocument = require('../models/DriverDocument');
 const jwt = require('jsonwebtoken');
 const router = express.Router();
 
@@ -10,7 +11,7 @@ const authenticateAdmin = async (req, res, next) => {
     const token = req.headers.authorization?.split(' ')[1];
     if (!token) throw new Error();
     
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'rydo_secret');
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'Rydo_secret');
     const user = await User.findById(decoded.userId);
     if (!user || user.role !== 'admin') throw new Error();
     
@@ -384,6 +385,79 @@ router.put('/drivers/:driverId/verify', authenticateAdmin, async (req, res) => {
       message: `Driver ${isVerified ? 'verified' : 'unverified'} successfully`,
       driver
     });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Review one driver document (license | aadhaar | rc | insurance).
+// The driver becomes verified once licence, Aadhaar and RC are all verified.
+const REQUIRED_DOCS = ['license', 'aadhaar', 'rc'];
+const ALL_DOCS = ['license', 'aadhaar', 'rc', 'insurance'];
+
+// The number the driver typed for each document ('' when missing)
+const docNumber = (details, key) => {
+  const d = details || {};
+  if (key === 'license') return d.licenseNumber || '';
+  if (key === 'aadhaar') return d.aadhaarLast4 || '';
+  return (d.documents && d.documents[key]) || '';
+};
+
+router.put('/drivers/:driverId/documents/:docKey', authenticateAdmin, async (req, res) => {
+  try {
+    const { docKey } = req.params;
+    const { status, note } = req.body;
+    if (!ALL_DOCS.includes(docKey)) {
+      return res.status(400).json({ success: false, message: 'Unknown document' });
+    }
+    if (!['verified', 'rejected', 'pending'].includes(status)) {
+      return res.status(400).json({ success: false, message: 'Status must be verified, rejected or pending' });
+    }
+
+    const driver = await User.findOne({ _id: req.params.driverId, role: 'driver' });
+    if (!driver) {
+      return res.status(404).json({ success: false, message: 'Driver not found' });
+    }
+    const details = driver.driverDetails || {};
+    if (!docNumber(details, docKey)) {
+      return res.status(400).json({ success: false, message: 'Driver has not entered this document number' });
+    }
+    // Approving needs the uploaded image too, so a reviewer always has something to check
+    if (status === 'verified' && !(details.docFiles && details.docFiles[docKey])) {
+      return res.status(400).json({ success: false, message: 'Driver has not uploaded an image for this document' });
+    }
+
+    driver.set(`driverDetails.docStatus.${docKey}`, status);
+    driver.set(`driverDetails.docNotes.${docKey}`, status === 'rejected' ? String(note || '').slice(0, 200) : '');
+
+    const statuses = driver.driverDetails.docStatus || {};
+    driver.isVerified = REQUIRED_DOCS.every(k => statuses[k] === 'verified');
+    await driver.save();
+
+    res.json({ success: true, message: `Document ${status}`, isVerified: driver.isVerified });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// View a driver's uploaded document image (admin only)
+router.get('/drivers/:driverId/documents/:docKey/file', authenticateAdmin, async (req, res) => {
+  try {
+    if (!ALL_DOCS.includes(req.params.docKey)) {
+      return res.status(400).json({ success: false, message: 'Unknown document' });
+    }
+    const doc = await DriverDocument
+      .findOne({ driver: req.params.driverId, docKey: req.params.docKey })
+      .select('+data');
+    if (!doc) {
+      return res.status(404).json({ success: false, message: 'No file uploaded' });
+    }
+    res.set({
+      'Content-Type': doc.contentType,
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    res.send(doc.data);
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }

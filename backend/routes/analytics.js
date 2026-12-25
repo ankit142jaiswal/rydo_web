@@ -10,7 +10,7 @@ const authenticate = async (req, res, next) => {
     const token = req.headers.authorization?.split(' ')[1];
     if (!token) throw new Error();
     
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'rydo_secret');
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'Rydo_secret');
     const user = await User.findById(decoded.userId);
     if (!user) throw new Error();
     

@@ -1,7 +1,7 @@
 {
   "name": "rydo-web-backend",
   "version": "1.0.0",
-  "description": "RYDO Web Backend - Admin Dashboard & Customer Portal API",
+  "description": "Rydo Web Backend - Admin Dashboard & Customer Portal API",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -27,7 +27,7 @@
     "jsonwebtoken": "^9.0.2",
     "moment": "^2.29.4",
     "mongoose": "^7.5.0",
-    "multer": "^1.4.4",
+    "multer": "^1.4.5-lts.1",
     "nodemailer": "^6.9.4",
     "razorpay": "^2.9.2",
     "socket.io": "^4.7.2",
@@ -45,6 +45,6 @@
     "dashboard",
     "mern"
   ],
-  "author": "RYDO Team",
+  "author": "Rydo Team",
   "license": "MIT"
 }

@@ -1,6 +1,8 @@
 const express = require('express');
 const Ride = require('../models/Ride');
 const User = require('../models/User');
+const { ensureRideOtp } = require('../utils/rideOtp');
+const { calculateFare, distanceKm, parseReturnTrip, estimatedMinutes } = require('../utils/fare');
 const jwt = require('jsonwebtoken');
 const router = express.Router();
 
@@ -10,7 +12,7 @@ const authenticate = async (req, res, next) => {
     const token = req.headers.authorization?.split(' ')[1];
     if (!token) throw new Error();
     
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'rydo_secret');
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'Rydo_secret');
     const user = await User.findById(decoded.userId);
     if (!user) throw new Error();
     
@@ -21,46 +23,45 @@ const authenticate = async (req, res, next) => {
   }
 };
 
-// Calculate fare based on distance and service type
-const calculateFare = (distance, serviceType) => {
-  const rates = {
-    'bike-taxi': { base: 25, perKm: 8 },
-    'courier': { base: 20, perKm: 6 },
-    'auto': { base: 40, perKm: 12 },
-    'mini-truck': { base: 100, perKm: 20 },
-    'truck': { base: 200, perKm: 35 }
-  };
-  
-  const rate = rates[serviceType] || rates['bike-taxi'];
-  const baseFare = rate.base;
-  const distanceFare = distance * rate.perKm;
-  const total = baseFare + distanceFare;
-  const commission = total * 0.2; // 20% commission
-  const driverEarning = total - commission;
-  
-  return { baseFare, distanceFare, total, commission, driverEarning };
-};
+// Fare calculation lives in ../utils/fare.js (shared with /customers/estimate)
+
+// A ride in any of these states blocks the customer from booking another
+const ACTIVE_RIDE_STATUSES = ['requested', 'accepted', 'arrived', 'started'];
 
 // Book a ride
 router.post('/book', authenticate, async (req, res) => {
   try {
     const { pickup, destination, serviceType, paymentMethod, specialInstructions } = req.body;
-    
-    // Calculate distance (simplified - in real app use Google Maps API)
-    const distance = Math.sqrt(
-      Math.pow(destination.coordinates[0] - pickup.coordinates[0], 2) +
-      Math.pow(destination.coordinates[1] - pickup.coordinates[1], 2)
-    ) * 111; // Rough km conversion
-    
-    const fare = calculateFare(distance, serviceType);
+
+    const { returnTrip, error: returnError } = parseReturnTrip(req.body.returnTrip);
+    if (returnError) return res.status(400).json({ success: false, message: returnError });
+
+    // One ride at a time: block booking while the customer has a ride in progress
+    const activeRide = await Ride.findOne({
+      customer: req.user._id,
+      status: { $in: ACTIVE_RIDE_STATUSES }
+    }).select('rideId status');
+    if (activeRide) {
+      return res.status(409).json({
+        success: false,
+        code: 'ACTIVE_RIDE_EXISTS',
+        message: 'You already have a ride in progress. Complete or cancel it before booking another.',
+        activeRide: { rideId: activeRide.rideId, status: activeRide.status }
+      });
+    }
+
+    const distance = distanceKm(pickup.coordinates, destination.coordinates);
+    const fare = calculateFare(distance, serviceType, returnTrip);
     
     const ride = new Ride({
       customer: req.user._id,
       serviceType,
       pickup,
       destination,
-      distance: Math.max(distance, 1), // Minimum 1km
+      distance,
+      duration: estimatedMinutes(distance, serviceType, returnTrip),
       fare,
+      returnTrip,
       payment: { method: paymentMethod },
       specialInstructions
     });
@@ -86,7 +87,7 @@ router.post('/book', authenticate, async (req, res) => {
         role: 'driver',
         isActive: true,
         'driverDetails.isOnline': true,
-        'driverDetails.vehicleType': requiredVehicleType,
+        'driverDetails.vehicleType': { $in: [requiredVehicleType, null] },
         'driverDetails.location': {
           $near: {
             $geometry: { type: 'Point', coordinates: pickup.coordinates },
@@ -104,14 +105,16 @@ router.post('/book', authenticate, async (req, res) => {
         role: 'driver',
         isActive: true,
         'driverDetails.isOnline': true,
-        'driverDetails.vehicleType': requiredVehicleType
+        'driverDetails.vehicleType': { $in: [requiredVehicleType, null] }
       }).select('_id name').limit(10);
     }
 
     // Persist a notification for each nearby driver
     const Notification = require('../models/Notification');
     const notifTitle = 'New Ride Request';
-    const notifMessage = `${serviceType} ride from ${ride.pickup.address || 'pickup'} to ${ride.destination.address || 'destination'} — ₹${ride.fare.total}`;
+    const notifMessage = `${serviceType} ride from ${ride.pickup.address || 'pickup'} to ${ride.destination.address || 'destination'}` +
+      (returnTrip.enabled ? ` and back (wait ${returnTrip.waitMinutes} min)` : '') +
+      ` — ₹${ride.fare.total}`;
     if (nearbyDrivers.length > 0) {
       await Notification.insertMany(nearbyDrivers.map(d => ({
         userId: d._id,
@@ -139,6 +142,7 @@ router.post('/book', authenticate, async (req, res) => {
       serviceType: ride.serviceType,
       fare: ride.fare.total,
       distance: ride.distance,
+      returnTrip: ride.returnTrip,
       customerName: ride.customer.name,
       title: notifTitle,
       message: notifMessage
@@ -151,6 +155,7 @@ router.post('/book', authenticate, async (req, res) => {
       success: true,
       message: 'Ride booked successfully',
       ride,
+      rideOtp: await ensureRideOtp(req.user),
       notifiedDrivers: nearbyDrivers.length
     });
   } catch (error) {
@@ -177,6 +182,36 @@ router.get('/my-rides', authenticate, async (req, res) => {
   }
 });
 
+// Open ride requests a driver can accept (matching the driver's vehicle type)
+router.get('/available', authenticate, async (req, res) => {
+  try {
+    if (req.user.role !== 'driver') {
+      return res.status(403).json({ success: false, message: 'Only drivers can view available rides' });
+    }
+
+    const serviceTypesByVehicle = {
+      bike: ['bike-taxi', 'courier'],
+      auto: ['auto'],
+      'mini-truck': ['mini-truck'],
+      truck: ['truck']
+    };
+    const vehicleType = req.user.driverDetails && req.user.driverDetails.vehicleType;
+    const serviceTypes = serviceTypesByVehicle[vehicleType]; // undefined if not set: show all
+
+    const query = { status: 'requested', driver: { $exists: false } };
+    if (serviceTypes) query.serviceType = { $in: serviceTypes };
+
+    const rides = await Ride.find({ ...query })
+      .populate('customer', 'name phone')
+      .sort({ createdAt: -1 })
+      .limit(50);
+
+    res.json({ success: true, rides });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // Accept ride (driver)
 router.post('/:rideId/accept', authenticate, async (req, res) => {
   try {
@@ -184,15 +219,15 @@ router.post('/:rideId/accept', authenticate, async (req, res) => {
       return res.status(403).json({ success: false, message: 'Only drivers can accept rides' });
     }
     
-    const ride = await Ride.findOne({ rideId: req.params.rideId, status: 'requested' });
+    // Atomic claim so two drivers cannot accept the same ride
+    const ride = await Ride.findOneAndUpdate(
+      { rideId: req.params.rideId, status: 'requested' },
+      { $set: { driver: req.user._id, status: 'accepted', 'timeline.accepted': new Date() } },
+      { new: true }
+    );
     if (!ride) {
       return res.status(404).json({ success: false, message: 'Ride not found or already accepted' });
     }
-    
-    ride.driver = req.user._id;
-    ride.status = 'accepted';
-    ride.timeline.accepted = new Date();
-    await ride.save();
     
     await ride.populate(['customer', 'driver']);
     
@@ -227,6 +262,19 @@ router.put('/:rideId/status', authenticate, async (req, res) => {
     // Check permissions
     if (req.user.role === 'driver' && (!ride.driver || !ride.driver.equals(req.user._id))) {
       return res.status(403).json({ success: false, message: 'Not authorized' });
+    }
+
+    // Captain must enter the customer's ride OTP to start the trip
+    if (status === 'started' && req.user.role === 'driver') {
+      const customer = await User.findById(ride.customer);
+      const expected = await ensureRideOtp(customer);
+      const given = String(req.body.otp || '').trim();
+      if (!given) {
+        return res.status(400).json({ success: false, message: 'Ride OTP is required to start the trip' });
+      }
+      if (given !== expected) {
+        return res.status(400).json({ success: false, message: 'Incorrect OTP. Ask the customer for their 4-digit ride OTP.' });
+      }
     }
     
     ride.status = status;
@@ -272,8 +320,12 @@ router.get('/:rideId', authenticate, async (req, res) => {
     if (!ride) {
       return res.status(404).json({ success: false, message: 'Ride not found' });
     }
-    
-    res.json({ success: true, ride });
+
+    // Only the ride's own customer gets their OTP back
+    const isCustomer = ride.customer && ride.customer._id.equals(req.user._id);
+    const rideOtp = isCustomer ? await ensureRideOtp(req.user) : undefined;
+
+    res.json({ success: true, ride, ...(rideOtp && { rideOtp }) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }

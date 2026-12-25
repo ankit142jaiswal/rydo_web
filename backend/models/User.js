@@ -27,6 +27,29 @@ const userSchema = new mongoose.Schema({
       insurance: String,
       photo: String
     },
+    // Review state per document: pending (submitted) | verified | rejected (set by admin)
+    docStatus: {
+      license: { type: String, enum: ['pending', 'verified', 'rejected'] },
+      aadhaar: { type: String, enum: ['pending', 'verified', 'rejected'] },
+      rc: { type: String, enum: ['pending', 'verified', 'rejected'] },
+      insurance: { type: String, enum: ['pending', 'verified', 'rejected'] }
+    },
+    docNotes: {
+      license: String,
+      aadhaar: String,
+      rc: String,
+      insurance: String
+    },
+    // True once an image has been uploaded for that document
+    docFiles: {
+      license: Boolean,
+      aadhaar: Boolean,
+      rc: Boolean,
+      insurance: Boolean
+    },
+    // Aadhaar: only the last 4 digits are kept; the hash detects reuse across accounts
+    aadhaarLast4: String,
+    aadhaarHash: { type: String, select: false },
     location: {
       type: { type: String, enum: ['Point'], default: 'Point' },
       coordinates: { type: [Number], default: [0, 0] }
@@ -41,7 +64,9 @@ const userSchema = new mongoose.Schema({
       coordinates: [Number]
     }],
     totalRides: { type: Number, default: 0 },
-    rating: { type: Number, default: 5.0 }
+    rating: { type: Number, default: 5.0 },
+    // 4-digit OTP shown to the captain to start every ride
+    rideOtp: { type: String }
   },
   
   wallet: { type: Number, default: 0 },
