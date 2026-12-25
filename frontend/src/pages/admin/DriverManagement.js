@@ -30,12 +30,10 @@ import {
   InputAdornment,
   Tabs,
   Tab,
-  List,
-  ListItem,
-  ListItemText,
-  ListItemIcon,
   Divider,
-  CircularProgress
+  CircularProgress,
+  Alert,
+  Tooltip,
 } from '@mui/material';
 import {
   Person,
@@ -45,19 +43,309 @@ import {
   Edit,
   Block,
   CheckCircle,
-  DirectionsCar,
   Star,
   Phone,
-  Email,
-  LocationOn,
   Verified,
-  Warning,
-  Description
+  Description,
+  CheckCircleOutline,
+  CancelOutlined,
+  ImageSearch,
+  HourglassEmpty,
+  Close,
 } from '@mui/icons-material';
 
+// ─── constants ───────────────────────────────────────────────────────────────
+const DOC_KEYS = ['license', 'aadhaar', 'rc', 'insurance'];
+const DOC_LABELS = {
+  license: 'Driving License',
+  aadhaar: 'Aadhaar Card',
+  rc: 'Vehicle RC',
+  insurance: 'Insurance',
+};
+// insurance is optional — account verification doesn't require it
+const REQUIRED_DOCS = ['license', 'aadhaar', 'rc'];
+
+// ─── helpers ─────────────────────────────────────────────────────────────────
+const token = () => localStorage.getItem('token') || sessionStorage.getItem('token') || '';
+
+const authHeaders = () => ({ Authorization: `Bearer ${token()}` });
+
+/** Returns the number the driver entered for a given docKey, or '' if none. */
+const docNumber = (driver, key) => {
+  const d = driver?.driverDetails || {};
+  if (key === 'license') return d.licenseNumber || '';
+  if (key === 'aadhaar') return d.aadhaarLast4 ? `XXXX XXXX ${d.aadhaarLast4}` : '';
+  return d.documents?.[key] || '';
+};
+
+const statusColor = (s) =>
+  s === 'verified' ? 'success' : s === 'rejected' ? 'error' : s === 'pending' ? 'warning' : 'default';
+
+const statusIcon = (s) => {
+  if (s === 'verified') return <CheckCircleOutline fontSize="small" color="success" />;
+  if (s === 'rejected') return <CancelOutlined fontSize="small" color="error" />;
+  if (s === 'pending') return <HourglassEmpty fontSize="small" color="warning" />;
+  return <Description fontSize="small" color="disabled" />;
+};
+
+// ─── DocumentsTab ─────────────────────────────────────────────────────────────
+/**
+ * Shows each KYC document with its current status, the number the driver
+ * entered, and Verify / Reject buttons.  Calls the backend on every action
+ * and refreshes the driver record when done.
+ */
+function DocumentsTab({ driver, onRefresh }) {
+  const [busy, setBusy] = useState(null);       // docKey currently being saved
+  const [rejectKey, setRejectKey] = useState(null);  // docKey for reject dialog
+  const [rejectNote, setRejectNote] = useState('');
+  const [imgKey, setImgKey] = useState(null);   // docKey whose image is open
+  const [imgUrl, setImgUrl] = useState(null);
+  const [imgLoading, setImgLoading] = useState(false);
+  const [imgError, setImgError] = useState(null);
+  const [actionError, setActionError] = useState(null);
+
+  const docStatus = driver?.driverDetails?.docStatus || {};
+  const docNotes  = driver?.driverDetails?.docNotes  || {};
+  const docFiles  = driver?.driverDetails?.docFiles  || {};
+
+  // ── view image ──────────────────────────────────────────────────────────────
+  const handleViewImage = async (key) => {
+    setImgKey(key);
+    setImgUrl(null);
+    setImgError(null);
+    setImgLoading(true);
+    try {
+      const res = await axios.get(
+        `/api/admin/drivers/${driver._id}/documents/${key}/file`,
+        { headers: authHeaders(), responseType: 'blob' }
+      );
+      setImgUrl(URL.createObjectURL(res.data));
+    } catch {
+      setImgError('Could not load image.');
+    } finally {
+      setImgLoading(false);
+    }
+  };
+
+  const closeImage = () => {
+    if (imgUrl) URL.revokeObjectURL(imgUrl);
+    setImgKey(null);
+    setImgUrl(null);
+    setImgError(null);
+  };
+
+  // ── review ──────────────────────────────────────────────────────────────────
+  const review = async (key, status, note = '') => {
+    setBusy(key);
+    setActionError(null);
+    try {
+      await axios.put(
+        `/api/admin/drivers/${driver._id}/documents/${key}`,
+        { status, note },
+        { headers: authHeaders() }
+      );
+      await onRefresh(driver._id);
+    } catch (err) {
+      setActionError(
+        err?.response?.data?.message || `Failed to ${status} document`
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleVerify = (key) => review(key, 'verified');
+
+  const handleRejectOpen = (key) => {
+    setRejectKey(key);
+    setRejectNote(docNotes[key] || '');
+  };
+
+  const handleRejectConfirm = async () => {
+    if (!rejectKey) return;
+    await review(rejectKey, 'rejected', rejectNote);
+    setRejectKey(null);
+    setRejectNote('');
+  };
+
+  // ── derived: is the whole account now fully verified? ──────────────────────
+  const allRequired = REQUIRED_DOCS.every(k => docStatus[k] === 'verified');
+
+  return (
+    <Box>
+      {/* Overall verification badge */}
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
+        <Typography variant="subtitle1" fontWeight={600}>Account verification:</Typography>
+        {driver?.isVerified
+          ? <Chip icon={<Verified />} label="Verified" color="success" />
+          : allRequired
+            ? <Chip label="All required docs verified — save pending" color="warning" />
+            : <Chip label="Pending — review documents below" color="default" />
+        }
+      </Box>
+
+      {actionError && (
+        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setActionError(null)}>
+          {actionError}
+        </Alert>
+      )}
+
+      <Grid container spacing={2}>
+        {DOC_KEYS.map((key) => {
+          const number   = docNumber(driver, key);
+          const status   = number ? (docStatus[key] || 'pending') : 'none';
+          const note     = docNotes[key] || '';
+          const hasFile  = !!docFiles[key];
+          const required = REQUIRED_DOCS.includes(key);
+          const isBusy   = busy === key;
+
+          return (
+            <Grid item xs={12} key={key}>
+              <Paper variant="outlined" sx={{ p: 2 }}>
+                <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 1.5, flexWrap: 'wrap' }}>
+                  {/* Icon + label */}
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 160 }}>
+                    {statusIcon(status)}
+                    <Box>
+                      <Typography variant="subtitle2">
+                        {DOC_LABELS[key]}
+                        {!required && (
+                          <Typography component="span" variant="caption" color="text.secondary"> (optional)</Typography>
+                        )}
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary">
+                        {number || 'Not entered yet'}
+                      </Typography>
+                    </Box>
+                  </Box>
+
+                  {/* Status chip */}
+                  <Box sx={{ flex: 1 }}>
+                    <Chip
+                      label={status === 'none' ? 'Not submitted' : status.charAt(0).toUpperCase() + status.slice(1)}
+                      color={statusColor(status)}
+                      size="small"
+                    />
+                    {status === 'rejected' && note && (
+                      <Typography variant="caption" color="error" display="block" sx={{ mt: 0.5 }}>
+                        Reason: {note}
+                      </Typography>
+                    )}
+                  </Box>
+
+                  {/* Actions */}
+                  <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+                    {/* View image */}
+                    <Tooltip title={hasFile ? 'View uploaded image' : 'No image uploaded'}>
+                      <span>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          startIcon={<ImageSearch />}
+                          disabled={!hasFile || isBusy}
+                          onClick={() => handleViewImage(key)}
+                        >
+                          View
+                        </Button>
+                      </span>
+                    </Tooltip>
+
+                    {/* Verify */}
+                    <Tooltip title={
+                      !number ? 'Driver has not entered this document number' :
+                      !hasFile ? 'Driver has not uploaded an image yet' : 'Mark as verified'
+                    }>
+                      <span>
+                        <Button
+                          size="small"
+                          variant="contained"
+                          color="success"
+                          startIcon={isBusy ? <CircularProgress size={14} color="inherit" /> : <CheckCircleOutline />}
+                          disabled={!number || !hasFile || isBusy || status === 'verified'}
+                          onClick={() => handleVerify(key)}
+                        >
+                          {status === 'verified' ? 'Verified' : 'Verify'}
+                        </Button>
+                      </span>
+                    </Tooltip>
+
+                    {/* Reject */}
+                    <Tooltip title={!number ? 'Driver has not entered this document number' : 'Reject with reason'}>
+                      <span>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          color="error"
+                          startIcon={isBusy ? <CircularProgress size={14} color="inherit" /> : <CancelOutlined />}
+                          disabled={!number || isBusy || status === 'rejected'}
+                          onClick={() => handleRejectOpen(key)}
+                        >
+                          {status === 'rejected' ? 'Rejected' : 'Reject'}
+                        </Button>
+                      </span>
+                    </Tooltip>
+                  </Box>
+                </Box>
+              </Paper>
+            </Grid>
+          );
+        })}
+      </Grid>
+
+      {/* ── Reject dialog ─────────────────────────────────────────────────── */}
+      <Dialog open={!!rejectKey} onClose={() => setRejectKey(null)} maxWidth="xs" fullWidth>
+        <DialogTitle>Reject — {rejectKey ? DOC_LABELS[rejectKey] : ''}</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" sx={{ mb: 2 }}>
+            Provide a reason so the driver knows what to fix.
+          </Typography>
+          <TextField
+            autoFocus
+            fullWidth
+            multiline
+            rows={3}
+            label="Reason (optional)"
+            value={rejectNote}
+            onChange={e => setRejectNote(e.target.value)}
+            inputProps={{ maxLength: 200 }}
+            helperText={`${rejectNote.length}/200`}
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setRejectKey(null)}>Cancel</Button>
+          <Button variant="contained" color="error" onClick={handleRejectConfirm}>
+            Confirm Reject
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* ── Image viewer dialog ───────────────────────────────────────────── */}
+      <Dialog open={!!imgKey} onClose={closeImage} maxWidth="md" fullWidth>
+        <DialogTitle sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          {imgKey ? DOC_LABELS[imgKey] : ''} — {driver?.name}
+          <IconButton onClick={closeImage} size="small"><Close /></IconButton>
+        </DialogTitle>
+        <DialogContent sx={{ textAlign: 'center', minHeight: 300 }}>
+          {imgLoading && <CircularProgress sx={{ mt: 6 }} />}
+          {imgError  && <Alert severity="error">{imgError}</Alert>}
+          {imgUrl && (
+            <img
+              src={imgUrl}
+              alt="document"
+              style={{ maxWidth: '100%', maxHeight: '70vh', borderRadius: 8 }}
+            />
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={closeImage}>Close</Button>
+        </DialogActions>
+      </Dialog>
+    </Box>
+  );
+}
+
+// ─── Main component ───────────────────────────────────────────────────────────
 const DriverManagement = () => {
-  console.log('DriverManagement component loaded');
-  
   const [drivers, setDrivers] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -65,7 +353,7 @@ const DriverManagement = () => {
     search: '',
     status: 'all',
     verificationStatus: 'all',
-    isOnline: 'all'
+    isOnline: 'all',
   });
   const [selectedDriver, setSelectedDriver] = useState(null);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -75,182 +363,119 @@ const DriverManagement = () => {
   const [page, setPage] = useState(1);
   const driversPerPage = 10;
 
-  // Fetch drivers from API
+  // ── data fetching ──────────────────────────────────────────────────────────
   const fetchDrivers = async () => {
     try {
       setLoading(true);
-      // Add timestamp to prevent caching
-      const response = await axios.get(`/api/admin/users?role=driver&t=${Date.now()}`);
-      if (response.data.success) {
-        setDrivers(response.data.users);
-      }
+      const response = await axios.get(
+        `/api/admin/users?role=driver&t=${Date.now()}`,
+        { headers: authHeaders() }
+      );
+      if (response.data.success) setDrivers(response.data.users);
     } catch (error) {
       console.error('Error fetching drivers:', error);
-      // Fallback to mock data if API fails
-      setDrivers([
-        {
-          _id: 'D001',
-          name: 'Rajesh Kumar',
-          email: 'rajesh.kumar@email.com',
-          phone: '+91 98765 43210',
-          role: 'driver',
-          status: 'active',
-          driverDetails: {
-            licenseNumber: 'DL123456789',
-            verificationStatus: 'verified',
-            isOnline: true,
-            rating: 4.8,
-            totalRides: 156,
-            earnings: 45000,
-            vehicle: {
-              make: 'Maruti Suzuki',
-              model: 'Swift Dzire',
-              year: '2020',
-              plateNumber: 'DL 01 AB 1234',
-              color: 'White'
-            }
-          },
-          createdAt: '2023-06-15'
-        },
-        {
-          _id: 'D002',
-          name: 'Amit Singh',
-          email: 'amit.singh@email.com',
-          phone: '+91 87654 32109',
-          role: 'driver',
-          status: 'active',
-          driverDetails: {
-            licenseNumber: 'DL987654321',
-            verificationStatus: 'pending',
-            isOnline: false,
-            rating: 4.9,
-            totalRides: 203,
-            earnings: 62000,
-            vehicle: {
-              make: 'Honda',
-              model: 'City',
-              year: '2019',
-              plateNumber: 'DL 02 CD 5678',
-              color: 'Silver'
-            }
-          },
-          createdAt: '2023-04-20'
-        }
-      ]);
     } finally {
       setLoading(false);
     }
   };
 
-  React.useEffect(() => {
-    fetchDrivers();
-  }, []);
-
-  const stats = {
-    total: 89,
-    active: 67,
-    online: 45,
-    pending: 12,
-    suspended: 10
-  };
-
-  const getStatusColor = (status) => {
-    switch (status) {
-      case 'active': return 'success';
-      case 'suspended': return 'error';
-      case 'pending': return 'warning';
-      default: return 'default';
+  /**
+   * Refresh a single driver in the list (called after a document review action).
+   * Falls back to a full list refresh if the per-driver endpoint isn't available.
+   */
+  const refreshDriver = async (driverId) => {
+    try {
+      const res = await axios.get(
+        `/api/admin/users?role=driver&t=${Date.now()}`,
+        { headers: authHeaders() }
+      );
+      if (res.data.success) {
+        const updated = res.data.users.find(d => d._id === driverId);
+        if (updated) {
+          setDrivers(prev => prev.map(d => d._id === driverId ? updated : d));
+          setSelectedDriver(updated);
+        }
+      }
+    } catch {
+      await fetchDrivers();
     }
   };
 
-  const getVerificationColor = (status) => {
-    switch (status) {
-      case 'verified': return 'success';
-      case 'pending': return 'warning';
-      case 'rejected': return 'error';
-      default: return 'default';
-    }
-  };
+  React.useEffect(() => { fetchDrivers(); }, []);
 
-  const getDocumentStatusColor = (status) => {
-    switch (status) {
-      case 'verified': return 'success';
-      case 'pending': return 'warning';
-      case 'expired': return 'error';
-      case 'rejected': return 'error';
-      default: return 'default';
-    }
-  };
+  // ── computed stats ─────────────────────────────────────────────────────────
+  const stats = React.useMemo(() => ({
+    total:     drivers.length,
+    active:    drivers.filter(d => d.isActive !== false).length,
+    online:    drivers.filter(d => d.driverDetails?.isOnline).length,
+    pending:   drivers.filter(d => !d.isVerified).length,
+    verified:  drivers.filter(d => d.isVerified).length,
+  }), [drivers]);
 
-  const handleFilterChange = (field, value) => {
-    setFilters(prev => ({ ...prev, [field]: value }));
-  };
+  // ── colour helpers ─────────────────────────────────────────────────────────
+  const getStatusColor    = s => s === 'active'   ? 'success' : s === 'suspended' ? 'error' : 'warning';
+  const getVerifColor     = s => s === 'verified'  ? 'success' : s === 'pending'   ? 'warning' : 'error';
+
+  // ── handlers ──────────────────────────────────────────────────────────────
+  const handleFilterChange = (field, value) => setFilters(prev => ({ ...prev, [field]: value }));
 
   const handleViewDetails = (driver) => {
     setSelectedDriver(driver);
+    setTabValue(0);
     setDialogOpen(true);
   };
 
-  const handleEditDriver = (driver) => {
-    setEditingDriver(driver);
-    setEditDialogOpen(true);
-  };
+  const handleEditDriver = (driver) => { setEditingDriver(driver); setEditDialogOpen(true); };
 
   const handleBlockDriver = async (driver) => {
     try {
-      const newStatus = driver.status === 'active' ? 'suspended' : 'active';
-      
-      // API call to update driver status
-      const response = await axios.put(`/api/admin/drivers/${driver._id}/status`, {
-        status: newStatus
-      });
-      
-      if (response.data.success) {
-        // Update local state with the response data
-        setDrivers(prev => prev.map(d => 
-          d._id === driver._id ? response.data.driver : d
-        ));
-        alert(`Driver ${driver.name} has been ${newStatus === 'suspended' ? 'blocked' : 'unblocked'}`);
-        // Refresh data from server to ensure consistency
-        setTimeout(() => fetchDrivers(), 500);
+      const newStatus = driver.isActive === false ? true : false;
+      const res = await axios.put(
+        `/api/admin/users/${driver._id}/status`,
+        { isActive: newStatus },
+        { headers: authHeaders() }
+      );
+      if (res.data.success) {
+        setDrivers(prev => prev.map(d => d._id === driver._id ? res.data.user : d));
       }
     } catch (error) {
       console.error('Error updating driver status:', error);
-      alert('Failed to update driver status');
     }
   };
 
-  const handleTabChange = async (event, newValue) => {
-    try {
-      setTabValue(newValue);
-      // Log tab change activity
-      await axios.post('/api/admin/activity-log', {
-        action: 'tab-change',
-        tab: newValue,
-        section: 'driver-details'
-      });
-    } catch (error) {
-      console.error('Error logging tab change:', error);
-      setTabValue(newValue); // Still update tab even if logging fails
-    }
-  };
-
+  // ── filter + paginate ──────────────────────────────────────────────────────
   const filteredDrivers = drivers.filter(driver => {
-    const matchesSearch = driver.name.toLowerCase().includes(filters.search.toLowerCase()) ||
-                         driver.phone.includes(filters.search) ||
-                         driver.driverDetails?.vehicle?.plateNumber?.toLowerCase().includes(filters.search.toLowerCase());
-    const matchesStatus = filters.status === 'all' || driver.status === filters.status;
-    const matchesVerification = filters.verificationStatus === 'all' || driver.driverDetails?.verificationStatus === filters.verificationStatus;
-    const matchesOnline = filters.isOnline === 'all' || 
-                         (filters.isOnline === 'online' && driver.driverDetails?.isOnline) ||
-                         (filters.isOnline === 'offline' && !driver.driverDetails?.isOnline);
-    
-    return matchesSearch && matchesStatus && matchesVerification && matchesOnline;
+    const q = filters.search.toLowerCase();
+    const matchesSearch =
+      driver.name?.toLowerCase().includes(q) ||
+      driver.phone?.includes(q) ||
+      driver.driverDetails?.vehicleNumber?.toLowerCase().includes(q);
+
+    const matchesStatus =
+      filters.status === 'all' ||
+      (filters.status === 'active'    &&  (driver.isActive !== false)) ||
+      (filters.status === 'suspended' && driver.isActive === false);
+
+    const matchesVerif =
+      filters.verificationStatus === 'all' ||
+      (filters.verificationStatus === 'verified' &&  driver.isVerified) ||
+      (filters.verificationStatus === 'pending'  && !driver.isVerified);
+
+    const matchesOnline =
+      filters.isOnline === 'all' ||
+      (filters.isOnline === 'online'  &&  driver.driverDetails?.isOnline) ||
+      (filters.isOnline === 'offline' && !driver.driverDetails?.isOnline);
+
+    return matchesSearch && matchesStatus && matchesVerif && matchesOnline;
   });
 
-  const paginatedDrivers = filteredDrivers.slice((page - 1) * driversPerPage, page * driversPerPage);
+  const paginatedDrivers = filteredDrivers.slice(
+    (page - 1) * driversPerPage,
+    page * driversPerPage
+  );
   const totalPages = Math.ceil(filteredDrivers.length / driversPerPage);
 
+  // ── render ─────────────────────────────────────────────────────────────────
   if (loading) {
     return (
       <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '50vh' }}>
@@ -261,159 +486,75 @@ const DriverManagement = () => {
 
   return (
     <Box>
-      <Typography variant="h4" gutterBottom>
-        🚗 Driver Management Dashboard
-      </Typography>
-      <Typography variant="body1" color="primary" sx={{ mb: 2 }}>
-        This is the Driver Management page - showing driver data and statistics
-      </Typography>
+      <Typography variant="h4" gutterBottom>🚗 Driver Management</Typography>
 
       {/* Stats Cards */}
-      <Grid container spacing={3} sx={{ mb: 3 }}>
-        <Grid item xs={12} sm={6} md={2.4}>
-          <Card>
-            <CardContent>
-              <Typography variant="h6">{stats.total}</Typography>
-              <Typography variant="body2" color="text.secondary">Total Drivers</Typography>
-            </CardContent>
-          </Card>
-        </Grid>
-        <Grid item xs={12} sm={6} md={2.4}>
-          <Card>
-            <CardContent>
-              <Typography variant="h6" color="success.main">{stats.active}</Typography>
-              <Typography variant="body2" color="text.secondary">Active</Typography>
-            </CardContent>
-          </Card>
-        </Grid>
-        <Grid item xs={12} sm={6} md={2.4}>
-          <Card>
-            <CardContent>
-              <Typography variant="h6" color="primary.main">{stats.online}</Typography>
-              <Typography variant="body2" color="text.secondary">Online Now</Typography>
-            </CardContent>
-          </Card>
-        </Grid>
-        <Grid item xs={12} sm={6} md={2.4}>
-          <Card>
-            <CardContent>
-              <Typography variant="h6" color="warning.main">{stats.pending}</Typography>
-              <Typography variant="body2" color="text.secondary">Pending Verification</Typography>
-            </CardContent>
-          </Card>
-        </Grid>
-        <Grid item xs={12} sm={6} md={2.4}>
-          <Card>
-            <CardContent>
-              <Typography variant="h6" color="error.main">{stats.suspended}</Typography>
-              <Typography variant="body2" color="text.secondary">Suspended</Typography>
-            </CardContent>
-          </Card>
-        </Grid>
+      <Grid container spacing={2} sx={{ mb: 3 }}>
+        {[
+          { label: 'Total',    value: stats.total,    color: 'text.primary' },
+          { label: 'Active',   value: stats.active,   color: 'success.main' },
+          { label: 'Online',   value: stats.online,   color: 'primary.main' },
+          { label: 'Pending',  value: stats.pending,  color: 'warning.main' },
+          { label: 'Verified', value: stats.verified, color: 'success.dark' },
+        ].map(s => (
+          <Grid item xs={6} sm={4} md={2.4} key={s.label}>
+            <Card>
+              <CardContent sx={{ py: 1.5 }}>
+                <Typography variant="h6" color={s.color}>{s.value}</Typography>
+                <Typography variant="body2" color="text.secondary">{s.label}</Typography>
+              </CardContent>
+            </Card>
+          </Grid>
+        ))}
       </Grid>
 
       {/* Filters */}
       <Card sx={{ mb: 3 }}>
         <CardContent>
           <Grid container spacing={2} alignItems="center">
-            <Grid item xs={12} md={3}>
+            <Grid item xs={12} md={4}>
               <TextField
-                fullWidth
-                placeholder="Search drivers..."
+                fullWidth size="small"
+                placeholder="Search by name, phone or vehicle…"
                 value={filters.search}
-                onChange={(e) => handleFilterChange('search', e.target.value)}
-                InputProps={{
-                  startAdornment: (
-                    <InputAdornment position="start">
-                      <Search />
-                    </InputAdornment>
-                  ),
-                }}
+                onChange={e => handleFilterChange('search', e.target.value)}
+                InputProps={{ startAdornment: <InputAdornment position="start"><Search /></InputAdornment> }}
               />
             </Grid>
-            <Grid item xs={12} md={2}>
-              <FormControl fullWidth>
-                <InputLabel>Status</InputLabel>
-                <Select
-                  value={filters.status}
-                  label="Status"
-                  onChange={(e) => handleFilterChange('status', e.target.value)}
-                >
-                  <MenuItem value="all">All Status</MenuItem>
-                  <MenuItem value="active">Active</MenuItem>
-                  <MenuItem value="suspended">Suspended</MenuItem>
-                  <MenuItem value="pending">Pending</MenuItem>
-                </Select>
-              </FormControl>
-            </Grid>
-            <Grid item xs={12} md={2}>
-              <FormControl fullWidth>
-                <InputLabel>Verification</InputLabel>
-                <Select
-                  value={filters.verificationStatus}
-                  label="Verification"
-                  onChange={(e) => handleFilterChange('verificationStatus', e.target.value)}
-                >
-                  <MenuItem value="all">All</MenuItem>
-                  <MenuItem value="verified">Verified</MenuItem>
-                  <MenuItem value="pending">Pending</MenuItem>
-                  <MenuItem value="rejected">Rejected</MenuItem>
-                </Select>
-              </FormControl>
-            </Grid>
-            <Grid item xs={12} md={2}>
-              <FormControl fullWidth>
-                <InputLabel>Online Status</InputLabel>
-                <Select
-                  value={filters.isOnline}
-                  label="Online Status"
-                  onChange={(e) => handleFilterChange('isOnline', e.target.value)}
-                >
-                  <MenuItem value="all">All</MenuItem>
-                  <MenuItem value="online">Online</MenuItem>
-                  <MenuItem value="offline">Offline</MenuItem>
-                </Select>
-              </FormControl>
-            </Grid>
-            <Grid item xs={12} md={3}>
-              <Button
-                fullWidth
-                variant="outlined"
-                startIcon={<FilterList />}
-                onClick={async () => {
-                  try {
-                    const response = await axios.get('/api/admin/drivers/advanced-filters');
-                    if (response.data.success) {
-                      console.log('Advanced filters loaded:', response.data.filters);
-                      alert('Advanced filters loaded!');
-                    }
-                  } catch (error) {
-                    console.error('Error loading advanced filters:', error);
-                  }
-                }}
-              >
-                Advanced Filters
-              </Button>
-            </Grid>
+            {[
+              { field: 'status',             label: 'Status',       items: [['all','All'],['active','Active'],['suspended','Suspended']] },
+              { field: 'verificationStatus', label: 'Verification', items: [['all','All'],['verified','Verified'],['pending','Pending']] },
+              { field: 'isOnline',           label: 'Online',       items: [['all','All'],['online','Online'],['offline','Offline']] },
+            ].map(f => (
+              <Grid item xs={12} md={2.5} key={f.field}>
+                <FormControl fullWidth size="small">
+                  <InputLabel>{f.label}</InputLabel>
+                  <Select
+                    value={filters[f.field]}
+                    label={f.label}
+                    onChange={e => handleFilterChange(f.field, e.target.value)}
+                  >
+                    {f.items.map(([v, l]) => <MenuItem key={v} value={v}>{l}</MenuItem>)}
+                  </Select>
+                </FormControl>
+              </Grid>
+            ))}
           </Grid>
         </CardContent>
       </Card>
 
-      {/* Drivers Table */}
+      {/* Table */}
       <Card>
         <CardContent>
-          <Typography variant="h6" gutterBottom>
-            Drivers ({filteredDrivers.length})
-          </Typography>
-          
+          <Typography variant="h6" gutterBottom>Drivers ({filteredDrivers.length})</Typography>
           <TableContainer component={Paper} variant="outlined">
-            <Table>
+            <Table size="small">
               <TableHead>
                 <TableRow>
                   <TableCell>Driver</TableCell>
                   <TableCell>Vehicle</TableCell>
-                  <TableCell>Status</TableCell>
-                  <TableCell>Verification</TableCell>
+                  <TableCell>Account</TableCell>
+                  <TableCell>Verified</TableCell>
                   <TableCell>Rating</TableCell>
                   <TableCell>Rides</TableCell>
                   <TableCell>Earnings</TableCell>
@@ -421,60 +562,49 @@ const DriverManagement = () => {
                 </TableRow>
               </TableHead>
               <TableBody>
-                {paginatedDrivers.map((driver) => (
+                {paginatedDrivers.map(driver => (
                   <TableRow key={driver._id} hover>
                     <TableCell>
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                        <Avatar>
-                          <Person />
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+                        <Avatar sx={{ width: 32, height: 32, fontSize: 14 }}>
+                          {driver.name?.charAt(0).toUpperCase()}
                         </Avatar>
                         <Box>
-                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
                             <Typography variant="subtitle2">{driver.name}</Typography>
                             {driver.driverDetails?.isOnline && (
-                              <Chip label="Online" color="success" size="small" />
+                              <Chip label="Online" color="success" size="small" sx={{ height: 16, fontSize: 10 }} />
                             )}
                           </Box>
-                          <Typography variant="caption" color="text.secondary">
-                            {driver.phone}
-                          </Typography>
-                          <Typography variant="caption" color="text.secondary" display="block">
-                            Joined: {new Date(driver.createdAt).toLocaleDateString()}
-                          </Typography>
+                          <Typography variant="caption" color="text.secondary">{driver.phone}</Typography>
                         </Box>
                       </Box>
                     </TableCell>
                     <TableCell>
                       <Typography variant="body2">
-                        {driver.driverDetails?.vehicle?.make} {driver.driverDetails?.vehicle?.model}
+                        {driver.driverDetails?.vehicleType || '—'}
                       </Typography>
                       <Typography variant="caption" color="text.secondary">
-                        {driver.driverDetails?.vehicle?.plateNumber} • {driver.driverDetails?.vehicle?.year}
+                        {driver.driverDetails?.vehicleNumber || ''}
                       </Typography>
                     </TableCell>
                     <TableCell>
-                      <Chip 
-                        label={driver.status} 
-                        color={getStatusColor(driver.status)}
+                      <Chip
+                        label={driver.isActive === false ? 'Suspended' : 'Active'}
+                        color={driver.isActive === false ? 'error' : 'success'}
                         size="small"
                       />
                     </TableCell>
                     <TableCell>
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                        <Chip 
-                          label={driver.driverDetails?.verificationStatus || 'pending'} 
-                          color={getVerificationColor(driver.driverDetails?.verificationStatus || 'pending')}
-                          size="small"
-                        />
-                        {driver.driverDetails?.verificationStatus === 'verified' && (
-                          <Verified color="success" fontSize="small" />
-                        )}
-                      </Box>
+                      {driver.isVerified
+                        ? <Chip icon={<CheckCircle sx={{ fontSize: '14px !important' }} />} label="Verified" color="success" size="small" />
+                        : <Chip label="Pending" color="warning" size="small" />
+                      }
                     </TableCell>
                     <TableCell>
                       <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                        <Star sx={{ fontSize: 16, color: '#FFD700' }} />
-                        <Typography variant="body2">{driver.driverDetails?.rating || 0}</Typography>
+                        <Star sx={{ fontSize: 14, color: '#FFD700' }} />
+                        <Typography variant="body2">{driver.driverDetails?.rating ?? '—'}</Typography>
                       </Box>
                     </TableCell>
                     <TableCell>
@@ -486,309 +616,181 @@ const DriverManagement = () => {
                       </Typography>
                     </TableCell>
                     <TableCell>
-                      <IconButton
-                        size="small"
-                        onClick={() => handleViewDetails(driver)}
-                      >
-                        <Visibility />
-                      </IconButton>
-                      <IconButton 
-                        size="small"
-                        onClick={() => handleEditDriver(driver)}
-                      >
-                        <Edit />
-                      </IconButton>
-                      <IconButton 
-                        size="small" 
-                        color={driver.status === 'active' ? 'error' : 'success'}
-                        onClick={() => handleBlockDriver(driver)}
-                      >
-                        {driver.status === 'active' ? <Block /> : <CheckCircle />}
-                      </IconButton>
+                      <Tooltip title="View details & review documents">
+                        <IconButton size="small" onClick={() => handleViewDetails(driver)}>
+                          <Visibility />
+                        </IconButton>
+                      </Tooltip>
+                      <Tooltip title="Edit driver">
+                        <IconButton size="small" onClick={() => handleEditDriver(driver)}>
+                          <Edit />
+                        </IconButton>
+                      </Tooltip>
+                      <Tooltip title={driver.isActive === false ? 'Unblock' : 'Block'}>
+                        <IconButton
+                          size="small"
+                          color={driver.isActive === false ? 'success' : 'error'}
+                          onClick={() => handleBlockDriver(driver)}
+                        >
+                          {driver.isActive === false ? <CheckCircle /> : <Block />}
+                        </IconButton>
+                      </Tooltip>
                     </TableCell>
                   </TableRow>
                 ))}
+                {paginatedDrivers.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={8} align="center" sx={{ py: 4 }}>
+                      <Typography color="text.secondary">No drivers match the current filters.</Typography>
+                    </TableCell>
+                  </TableRow>
+                )}
               </TableBody>
             </Table>
           </TableContainer>
 
-          {/* Pagination */}
           <Box sx={{ display: 'flex', justifyContent: 'center', mt: 3 }}>
-            <Pagination
-              count={totalPages}
-              page={page}
-              onChange={async (e, value) => {
-                try {
-                  setPage(value);
-                  // Log pagination activity
-                  await axios.post('/api/admin/activity-log', {
-                    action: 'pagination',
-                    page: value,
-                    section: 'driver-management'
-                  });
-                } catch (error) {
-                  console.error('Error logging pagination:', error);
-                  setPage(value); // Still update page even if logging fails
-                }
-              }}
-              color="primary"
-            />
+            <Pagination count={totalPages} page={page} onChange={(_, v) => setPage(v)} color="primary" />
           </Box>
         </CardContent>
       </Card>
 
-      {/* Driver Details Dialog */}
+      {/* ── Driver Details Dialog ─────────────────────────────────────────── */}
       <Dialog open={dialogOpen} onClose={() => setDialogOpen(false)} maxWidth="md" fullWidth>
-        <DialogTitle>
-          Driver Details - {selectedDriver?.name}
+        <DialogTitle sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>{selectedDriver?.name}</span>
+          {selectedDriver?.isVerified
+            ? <Chip icon={<CheckCircle />} label="Account Verified" color="success" size="small" />
+            : <Chip label="Pending Verification" color="warning" size="small" />
+          }
         </DialogTitle>
-        <DialogContent>
+        <DialogContent dividers>
           {selectedDriver && (
             <Box>
-              <Tabs value={tabValue} onChange={handleTabChange} sx={{ mb: 3 }}>
-                <Tab label="Personal Info" />
-                <Tab label="Vehicle Details" />
+              <Tabs value={tabValue} onChange={(_, v) => setTabValue(v)} sx={{ mb: 2 }}>
+                <Tab label="Personal" />
+                <Tab label="Vehicle" />
                 <Tab label="Documents" />
                 <Tab label="Performance" />
               </Tabs>
 
-              {/* Personal Info Tab */}
+              {/* Personal */}
               {tabValue === 0 && (
                 <Grid container spacing={3}>
                   <Grid item xs={12} md={6}>
-                    <Typography variant="h6" gutterBottom>Personal Information</Typography>
-                    <Box sx={{ mb: 2 }}>
-                      <Typography variant="body2" color="text.secondary">Full Name</Typography>
-                      <Typography variant="body1">{selectedDriver.name}</Typography>
-                    </Box>
-                    <Box sx={{ mb: 2 }}>
-                      <Typography variant="body2" color="text.secondary">Email</Typography>
-                      <Typography variant="body1">{selectedDriver.email}</Typography>
-                    </Box>
-                    <Box sx={{ mb: 2 }}>
-                      <Typography variant="body2" color="text.secondary">Phone</Typography>
-                      <Typography variant="body1">{selectedDriver.phone}</Typography>
-                    </Box>
-                    <Box sx={{ mb: 2 }}>
-                      <Typography variant="body2" color="text.secondary">License Number</Typography>
-                      <Typography variant="body1">{selectedDriver.driverDetails?.licenseNumber}</Typography>
-                    </Box>
+                    {[
+                      ['Full Name',  selectedDriver.name],
+                      ['Email',      selectedDriver.email],
+                      ['Phone',      selectedDriver.phone],
+                      ['Joined',     new Date(selectedDriver.createdAt).toLocaleDateString()],
+                    ].map(([label, value]) => (
+                      <Box key={label} sx={{ mb: 2 }}>
+                        <Typography variant="caption" color="text.secondary">{label}</Typography>
+                        <Typography variant="body1">{value || '—'}</Typography>
+                      </Box>
+                    ))}
                   </Grid>
                   <Grid item xs={12} md={6}>
-                    <Typography variant="h6" gutterBottom>Status Information</Typography>
                     <Box sx={{ mb: 2 }}>
-                      <Typography variant="body2" color="text.secondary">Account Status</Typography>
-                      <Chip 
-                        label={selectedDriver.status} 
-                        color={getStatusColor(selectedDriver.status)}
+                      <Typography variant="caption" color="text.secondary">Account Status</Typography>
+                      <Box><Chip
+                        label={selectedDriver.isActive === false ? 'Suspended' : 'Active'}
+                        color={selectedDriver.isActive === false ? 'error' : 'success'}
                         size="small"
-                      />
+                      /></Box>
                     </Box>
                     <Box sx={{ mb: 2 }}>
-                      <Typography variant="body2" color="text.secondary">Verification Status</Typography>
-                      <Chip 
-                        label={selectedDriver.driverDetails?.verificationStatus || 'pending'} 
-                        color={getVerificationColor(selectedDriver.driverDetails?.verificationStatus || 'pending')}
+                      <Typography variant="caption" color="text.secondary">Verification</Typography>
+                      <Box><Chip
+                        label={selectedDriver.isVerified ? 'Verified' : 'Pending'}
+                        color={selectedDriver.isVerified ? 'success' : 'warning'}
                         size="small"
-                      />
+                      /></Box>
                     </Box>
                     <Box sx={{ mb: 2 }}>
-                      <Typography variant="body2" color="text.secondary">Online Status</Typography>
-                      <Chip 
-                        label={selectedDriver.driverDetails?.isOnline ? 'Online' : 'Offline'} 
+                      <Typography variant="caption" color="text.secondary">Online Now</Typography>
+                      <Box><Chip
+                        label={selectedDriver.driverDetails?.isOnline ? 'Yes' : 'No'}
                         color={selectedDriver.driverDetails?.isOnline ? 'success' : 'default'}
                         size="small"
-                      />
-                    </Box>
-                    <Box sx={{ mb: 2 }}>
-                      <Typography variant="body2" color="text.secondary">Join Date</Typography>
-                      <Typography variant="body1">
-                        {new Date(selectedDriver.createdAt).toLocaleDateString()}
-                      </Typography>
+                      /></Box>
                     </Box>
                   </Grid>
                 </Grid>
               )}
 
-              {/* Vehicle Details Tab */}
+              {/* Vehicle */}
               {tabValue === 1 && (
-                <Box>
-                  <Typography variant="h6" gutterBottom>Vehicle Information</Typography>
-                  <Grid container spacing={3}>
-                    <Grid item xs={12} sm={6}>
-                      <Box sx={{ mb: 2 }}>
-                        <Typography variant="body2" color="text.secondary">Make & Model</Typography>
-                        <Typography variant="body1">
-                          {selectedDriver.driverDetails?.vehicle?.make} {selectedDriver.driverDetails?.vehicle?.model}
-                        </Typography>
-                      </Box>
-                      <Box sx={{ mb: 2 }}>
-                        <Typography variant="body2" color="text.secondary">Year</Typography>
-                        <Typography variant="body1">{selectedDriver.driverDetails?.vehicle?.year}</Typography>
-                      </Box>
-                      <Box sx={{ mb: 2 }}>
-                        <Typography variant="body2" color="text.secondary">Color</Typography>
-                        <Typography variant="body1">{selectedDriver.driverDetails?.vehicle?.color}</Typography>
-                      </Box>
+                <Grid container spacing={2}>
+                  {[
+                    ['Vehicle Type',   selectedDriver.driverDetails?.vehicleType],
+                    ['Vehicle Number', selectedDriver.driverDetails?.vehicleNumber],
+                    ['Model',          selectedDriver.driverDetails?.vehicleModel],
+                    ['License No.',    selectedDriver.driverDetails?.licenseNumber],
+                  ].map(([label, value]) => (
+                    <Grid item xs={12} sm={6} key={label}>
+                      <Typography variant="caption" color="text.secondary">{label}</Typography>
+                      <Typography variant="body1">{value || '—'}</Typography>
                     </Grid>
-                    <Grid item xs={12} sm={6}>
-                      <Box sx={{ mb: 2 }}>
-                        <Typography variant="body2" color="text.secondary">License Plate</Typography>
-                        <Typography variant="body1">{selectedDriver.driverDetails?.vehicle?.plateNumber}</Typography>
-                      </Box>
-                    </Grid>
-                  </Grid>
-                </Box>
+                  ))}
+                </Grid>
               )}
 
-              {/* Documents Tab */}
+              {/* Documents — the new review tab */}
               {tabValue === 2 && (
-                <Box>
-                  <Typography variant="h6" gutterBottom>Document Status</Typography>
-                  <List>
-                    {selectedDriver.driverDetails?.documents ? Object.entries(selectedDriver.driverDetails.documents).map(([docType, docInfo]) => (
-                      <React.Fragment key={docType}>
-                        <ListItem>
-                          <ListItemIcon>
-                            <Description />
-                          </ListItemIcon>
-                          <ListItemText
-                            primary={docType.charAt(0).toUpperCase() + docType.slice(1)}
-                            secondary={`Expires: ${new Date(docInfo.expiryDate).toLocaleDateString()}`}
-                          />
-                          <Chip
-                            label={docInfo.status}
-                            color={getDocumentStatusColor(docInfo.status)}
-                            size="small"
-                          />
-                        </ListItem>
-                        <Divider />
-                      </React.Fragment>
-                    )) : (
-                      <Typography variant="body2" color="text.secondary">
-                        No document information available
-                      </Typography>
-                    )}
-                  </List>
-                </Box>
+                <DocumentsTab
+                  driver={selectedDriver}
+                  onRefresh={refreshDriver}
+                />
               )}
 
-              {/* Performance Tab */}
+              {/* Performance */}
               {tabValue === 3 && (
-                <Box>
-                  <Typography variant="h6" gutterBottom>Performance Metrics</Typography>
-                  <Grid container spacing={3}>
-                    <Grid item xs={12} sm={6}>
-                      <Box sx={{ mb: 2 }}>
-                        <Typography variant="body2" color="text.secondary">Total Rides</Typography>
-                        <Typography variant="h5">{selectedDriver.driverDetails?.totalRides || 0}</Typography>
-                      </Box>
-                      <Box sx={{ mb: 2 }}>
-                        <Typography variant="body2" color="text.secondary">Average Rating</Typography>
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                          <Star sx={{ color: '#FFD700' }} />
-                          <Typography variant="h5">{selectedDriver.driverDetails?.rating || 0}</Typography>
-                        </Box>
-                      </Box>
+                <Grid container spacing={3}>
+                  {[
+                    ['Total Rides',   selectedDriver.driverDetails?.totalRides || 0, 'text.primary'],
+                    ['Rating',        `${selectedDriver.driverDetails?.rating ?? '—'} ★`, '#B8860B'],
+                    ['Total Earnings',`₹${(selectedDriver.driverDetails?.earnings || 0).toLocaleString()}`, 'success.main'],
+                  ].map(([label, value, color]) => (
+                    <Grid item xs={12} sm={4} key={label}>
+                      <Typography variant="caption" color="text.secondary">{label}</Typography>
+                      <Typography variant="h5" color={color}>{value}</Typography>
                     </Grid>
-                    <Grid item xs={12} sm={6}>
-                      <Box sx={{ mb: 2 }}>
-                        <Typography variant="body2" color="text.secondary">Total Earnings</Typography>
-                        <Typography variant="h5" color="success.main">
-                          ₹{(selectedDriver.driverDetails?.earnings || 0).toLocaleString()}
-                        </Typography>
-                      </Box>
-                    </Grid>
-                  </Grid>
-                </Box>
+                  ))}
+                </Grid>
               )}
             </Box>
           )}
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setDialogOpen(false)}>Close</Button>
-          <Button
-            variant="contained"
-            startIcon={<Phone />}
-            onClick={async () => {
-              try {
-                const response = await axios.post('/api/admin/drivers/contact', {
-                  driverId: selectedDriver._id,
-                  message: 'Admin contacted driver'
-                });
-                if (response.data.success) {
-                  alert('Driver contacted successfully!');
-                } else {
-                  alert('Failed to contact driver');
-                }
-              } catch (error) {
-                console.error('Error contacting driver:', error);
-                alert('Failed to contact driver');
-              }
-            }}
-          >
-            Contact Driver
-          </Button>
+          {tabValue !== 2 && (
+            <Button variant="outlined" onClick={() => setTabValue(2)}>
+              Go to Documents
+            </Button>
+          )}
         </DialogActions>
       </Dialog>
 
-      {/* Edit Driver Dialog */}
+      {/* ── Edit Driver Dialog ────────────────────────────────────────────── */}
       <Dialog open={editDialogOpen} onClose={() => setEditDialogOpen(false)} maxWidth="sm" fullWidth>
-        <DialogTitle>
-          Edit Driver - {editingDriver?.name}
-        </DialogTitle>
+        <DialogTitle>Edit Driver — {editingDriver?.name}</DialogTitle>
         <DialogContent>
           {editingDriver && (
             <Box sx={{ pt: 2 }}>
               <Grid container spacing={2}>
                 <Grid item xs={12}>
-                  <FormControl fullWidth>
-                    <InputLabel>Status</InputLabel>
-                    <Select
-                      value={editingDriver.status}
-                      label="Status"
-                      onChange={(e) => setEditingDriver({...editingDriver, status: e.target.value})}
-                    >
-                      <MenuItem value="active">Active</MenuItem>
-                      <MenuItem value="suspended">Suspended</MenuItem>
-                      <MenuItem value="pending">Pending</MenuItem>
-                    </Select>
-                  </FormControl>
-                </Grid>
-                <Grid item xs={12}>
-                  <FormControl fullWidth>
-                    <InputLabel>Verification Status</InputLabel>
-                    <Select
-                      value={editingDriver.driverDetails?.verificationStatus || 'pending'}
-                      label="Verification Status"
-                      onChange={(e) => setEditingDriver({
-                        ...editingDriver, 
-                        driverDetails: {
-                          ...editingDriver.driverDetails,
-                          verificationStatus: e.target.value
-                        }
-                      })}
-                    >
-                      <MenuItem value="verified">Verified</MenuItem>
-                      <MenuItem value="pending">Pending</MenuItem>
-                      <MenuItem value="rejected">Rejected</MenuItem>
-                    </Select>
-                  </FormControl>
-                </Grid>
-                <Grid item xs={12}>
                   <TextField
-                    fullWidth
-                    label="Phone Number"
-                    value={editingDriver.phone}
-                    onChange={(e) => setEditingDriver({...editingDriver, phone: e.target.value})}
+                    fullWidth label="Phone Number"
+                    value={editingDriver.phone || ''}
+                    onChange={e => setEditingDriver({ ...editingDriver, phone: e.target.value })}
                   />
                 </Grid>
                 <Grid item xs={12}>
                   <TextField
-                    fullWidth
-                    label="Email"
-                    value={editingDriver.email}
-                    onChange={(e) => setEditingDriver({...editingDriver, email: e.target.value})}
+                    fullWidth label="Email"
+                    value={editingDriver.email || ''}
+                    onChange={e => setEditingDriver({ ...editingDriver, email: e.target.value })}
                   />
                 </Grid>
               </Grid>
@@ -797,37 +799,25 @@ const DriverManagement = () => {
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setEditDialogOpen(false)}>Cancel</Button>
-          <Button 
-            variant="contained" 
+          <Button
+            variant="contained"
             onClick={async () => {
               try {
-                // API call to update driver
-                const response = await axios.put(`/api/admin/drivers/${editingDriver._id}`, {
-                  status: editingDriver.status,
-                  verificationStatus: editingDriver.driverDetails?.verificationStatus,
-                  phone: editingDriver.phone,
-                  email: editingDriver.email
-                });
-                
-                if (response.data.success) {
-                  // Update the drivers state with the response data
-                  setDrivers(prev => prev.map(d => 
-                    d._id === editingDriver._id ? response.data.driver : d
-                  ));
-                  alert('Driver details updated successfully!');
+                const res = await axios.put(
+                  `/api/admin/drivers/${editingDriver._id}`,
+                  { phone: editingDriver.phone, email: editingDriver.email },
+                  { headers: authHeaders() }
+                );
+                if (res.data.success) {
+                  setDrivers(prev => prev.map(d => d._id === editingDriver._id ? res.data.driver : d));
                   setEditDialogOpen(false);
-                  // Refresh data from server to ensure consistency
-                  setTimeout(() => fetchDrivers(), 500);
-                } else {
-                  alert('Failed to update driver details');
                 }
               } catch (error) {
                 console.error('Error updating driver:', error);
-                alert('Failed to update driver details');
               }
             }}
           >
-            Save Changes
+            Save
           </Button>
         </DialogActions>
       </Dialog>
